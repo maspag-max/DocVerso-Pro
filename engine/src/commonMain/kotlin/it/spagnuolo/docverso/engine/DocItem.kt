@@ -120,6 +120,8 @@ sealed interface DocItem {
         val borderColor: Int = 0,
         /** Colore di sfondo della cella 0xRRGGBB (null = nessuno). */
         val shading: Int? = null,
+        /** Testo a metà altezza della cella. */
+        val middle: Boolean = false,
     )
 
     /**

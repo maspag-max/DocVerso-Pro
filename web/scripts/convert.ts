@@ -19,13 +19,17 @@ const fake: TranslateBatch | undefined = flags.includes('--fake-translate')
   : undefined;
 
 let ocr: Ocr | undefined;
+const { createHash } = await import('crypto');
 let worker: Awaited<ReturnType<typeof createWorker>> | undefined;
 if (!flags.includes('--no-ocr')) {
-  ocr = async (r: Raster) => {
-    worker ??= await createWorker(ocrLangs('it').split('+'), 1, {
+  ocr = async (r: Raster, block) => {
+    // --cache: riusa le letture già fatte (per provare l'impaginazione senza rifare l'OCR)
+    const key = flags.includes('--cache') ? '/tmp/docverso-ocr-' + (block ? 'b3' : '') + (flags.find(f => f.startsWith('--da='))?.slice(5) ?? '') + '-' + createHash('md5').update(new Uint8Array(r.pixels().buffer)).digest('hex') + '.json' : '';
+    if (key) try { return JSON.parse(readFileSync(key, 'utf8')); } catch { /* prima volta */ }
+    worker ??= await createWorker(ocrLangs(flags.find(f => f.startsWith('--da='))?.slice(5) ?? 'it').split('+'), 1, {
       langPath: new URL('../public/tesseract/lang', import.meta.url).pathname, gzip: true, cachePath: '/tmp/docverso-tess',
     });
-    const img = prepareForOcr(r.crop(0, 0, r.width, r.height));
+    const img = prepareForOcr(r.crop(0, 0, r.width, r.height), block);
     if (flags.includes('--save-ocr-input')) writeFileSync(output + '.ocr.png', nodePlatform.png(img));
     const png = Buffer.from(nodePlatform.png(img));
     const w = worker;
@@ -33,12 +37,14 @@ if (!flags.includes('--no-ocr')) {
       await w.setParameters({ tessedit_pageseg_mode: (zone ? '6' : '3') as any });
       const res = await w.recognize(png, zone ? { rectangle: zone } : {}, { blocks: true, text: false });
       return res.data.blocks as any;
-    });
+    }, block);
     if (flags.includes('--debug')) console.error('OCR:', ws.filter(x => x.line >= 9000000).map(x => x.text).join(' '), '| grandi:', ws.filter(x => x.b - x.t > 60 || x.r - x.l > 600).map(x => `${x.text} ${Math.round(x.l)},${Math.round(x.t)}-${Math.round(x.r)},${Math.round(x.b)}`).join(' ; '));
+    if (key) writeFileSync(key, JSON.stringify(ws));
     return ws;
   };
 }
 
+if (flags.includes('--celle')) { let k = 0; (globalThis as any).DOCVERSO_CELLE = (a: Int32Array, w: number, h: number) => writeFileSync(`${output}.celle${k++}.png`, nodePlatform.png(nodePlatform.fromPixels(w, h, a).crop(0, 0, w, h))); }
 if (flags.includes('--debug')) { engine.debugScanLog(true); (globalThis as any).DOCVERSO_DEBUG = true; }
 const progress = (_d: number, _t: number, m: string) => process.stderr.write(`\r${m}                    `);
 const t0 = Date.now();

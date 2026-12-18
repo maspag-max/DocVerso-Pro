@@ -95,14 +95,22 @@ class WordBuilder(private val pageWidthMm: Double = 210.0, private val pageHeigh
 
     /**
      * Pagina scansionata ricostruita esatta (tabelle dalle linee, testo in posizione), già raddrizzata.
+     * [figures] = figure già pronte (pixel), [font] = carattere del documento (vedi [guessFont]).
      * [pixels] 0xRRGGBB riga per riga; [words] in pixel; [crop] ritaglia una zona (pixel) in JPEG.
      */
     fun addScanExactPage(
         words: Array<JsWord>, width: Int, height: Int, pixels: IntArray,
+        figures: Array<JsPic>, font: String,
         crop: (l: Int, t: Int, w: Int, h: Int) -> ByteArray?,
     ) {
         val ws = words.map { ScanExact.OcrWord(it.text, it.l.toFloat(), it.t.toFloat(), it.r.toFloat(), it.b.toFloat(), it.line, it.base?.toFloat(), it.confidence?.toFloat() ?: 90f) }
-        pages += listOf(ScanExact.build(ScanPage(width, height, pixels), pixels, ws) { r -> crop(r.l, r.t, r.w, r.h) })
+        scanned = true
+        scans += pages.size
+        pages += listOf(ScanExact.build(ScanPage(width, height, pixels), pixels, ws,
+            figures.map { ExactLayout.Pic(it.jpeg, it.l.toFloat(), it.t.toFloat(), it.r.toFloat(), it.b.toFloat()) }, font) { r -> crop(r.l, r.t, r.w, r.h) }.let { p ->
+            // Righe di tabella che si allungano: il testo riconosciuto non è mai largo esattamente come l'originale
+            DocItem.ExactPage(p.widthPt, p.heightPt, p.marginL, p.marginT, p.marginR, p.marginB, p.blocks.map { if (it is DocItem.Grid) it.copy(growRows = true) else it }, p.anchors, p.boxes)
+        })
     }
 
     /** Pagina con una sola immagine (foto senza testo riconosciuto). */
@@ -130,9 +138,22 @@ class WordBuilder(private val pageWidthMm: Double = 210.0, private val pageHeigh
         batch = BatchTranslation()
     }
 
+    /** Pagine da scansione: i rimandi si colorano come collegamenti (nei PDF digitali resta lo stile originale). */
+    private var scanned = false
+    private val scans = HashSet<Int>()
+
+    private var watermark: Pair<ByteArray, ByteArray?>? = null
+    /** Filigrana uguale su tutte le pagine (PNG trasparente a pagina intera; [sideways] = per le pagine orizzontali). */
+    fun setWatermark(png: ByteArray, sideways: ByteArray?) { watermark = png to sideways }
+
+    /** Adatta ogni pagina perché occupi una sola pagina Word (spazi e poi caratteri, solo dove serve). */
+    fun fitPages() { pages = ArrayList(pages.mapIndexed { i, p -> if (i !in scans) p else p.map { if (it is DocItem.ExactPage) PageFit.fit(it) else it } }) }
+
     /** File del pacchetto Word (da comprimere in zip così come sono). */
     fun build(title: String): Array<DocPart> {
         val w = MiniDocxWriter(pageWidthMm.toFloat(), pageHeightMm.toFloat())
+        watermark?.let { w.watermark(it.first, it.second) }
+        w.linkReferences(pages, scanned)
         pages.forEach { w.addItems(it) }
         return w.parts(title).map { DocPart(it.first, it.second) }.toTypedArray()
     }
@@ -201,3 +222,7 @@ fun debugScanLog(on: Boolean): String { val t = ScanExact.log.joinToString("\n")
 fun missedTextZones(width: Int, height: Int, pixels: IntArray, words: Array<JsWord>): Array<IntArray> =
     ScanPage(width, height, pixels).missedText(words.map { LayoutAnalyzer.Box(it.l.toFloat(), it.t.toFloat(), it.r.toFloat(), it.b.toFloat()) })
         .map { intArrayOf(it.l, it.t, it.w, it.h) }.toTypedArray()
+
+/** Carattere del documento dalle parole riconosciute (larghezze in pixel): Arial, Times New Roman, Cambria o Calibri. */
+@JsExport
+fun guessFont(texts: Array<String>, widths: DoubleArray): String = Widths.guessFont(texts.mapIndexed { i, t -> t to widths[i].toFloat() })

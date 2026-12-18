@@ -42,6 +42,10 @@ export const nodePlatform: Platform = {
       pixels: () => px, release: () => {},
     };
   },
+  pen(img) {
+    const c = toCanvas(img), ctx = c.getContext('2d');
+    return { ctx: ctx as any, result: () => { const d = ctx.getImageData(0, 0, c.width, c.height); return { data: d.data as any, width: c.width, height: c.height }; } };
+  },
   async encodeImage(img) {
     const c = imageToCanvas(img);
     if (!c) return null;

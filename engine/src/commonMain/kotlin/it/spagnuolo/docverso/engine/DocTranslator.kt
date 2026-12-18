@@ -1,5 +1,6 @@
 package it.spagnuolo.docverso.engine
 
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -85,9 +86,12 @@ class DocTranslator(private val raw: (String) -> String) {
         }
         // Testo che scorre (paragrafi di più righe): niente riduzione paragrafo per paragrafo, ma un'unica
         // riduzione per colonna (carattere e interlinea), così il testo tradotto occupa lo stesso spazio
+        // Figure e immagini ferme sulla pagina: il testo non può spostarsi, quindi si stringe riga per riga.
+        // Altrimenti il testo va a capo liberamente e, se serve, si adatta l'intera pagina (PageFit)
+        val fixed = p.anchors.any { !it.behind && it.h > 8f && it.w > 8f }
         val out = p.blocks.mapIndexed { i, b ->
             when (b) {
-                is DocItem.Para -> if (flowing(b, widths[i])) para(b) else wrapFit(fit(para(b), b, widths[i]), b, widths[i])
+                is DocItem.Para -> if (!fixed && b.frame == null && hanging(b)) para(if (b.firstLinePt != 0f) b else splitBullet(b)) else if (!fixed && b.pieces.size <= 1 && b.frame == null) para(b) else if (flowing(b, widths[i])) para(b) else wrapFit(fit(para(b), b, widths[i]), b, widths[i])
                 is DocItem.Grid -> grid(b)
                 else -> b
             }
@@ -99,7 +103,7 @@ class DocTranslator(private val raw: (String) -> String) {
             val idx = (from until i).filter { k -> (p.blocks[k] as? DocItem.Para)?.let { flowing(it, widths[k]) } == true }
             val grown = idx.sumOf { width((out[it] as DocItem.Para).pieces.flatMap { p -> p.runs }).toDouble() }
             val orig = idx.sumOf { width((p.blocks[it] as DocItem.Para).pieces.flatMap { p -> p.runs }).toDouble() }
-            if (orig > 0 && grown > orig) {
+            if (fixed && orig > 0 && grown > orig) {
                 val f = (1.0 / kotlin.math.sqrt(grown / orig * 1.05)).toFloat().coerceIn(0.85f, 1f)
                 for (k in idx) {
                     val q = out[k] as DocItem.Para
@@ -111,7 +115,7 @@ class DocTranslator(private val raw: (String) -> String) {
             }
             from = i + 1
         }
-        return DocItem.ExactPage(p.widthPt, p.heightPt, p.marginL, p.marginT, p.marginR, min(p.marginB, 2f), out, p.anchors, p.boxes.map { b -> DocItem.TextBox(b.x, b.y, b.w, b.h, runs(b.runs), b.upward) })
+        return PageFit.fit(DocItem.ExactPage(p.widthPt, p.heightPt, p.marginL, p.marginT, p.marginR, min(p.marginB, 2f), out, p.anchors, p.boxes.map { b -> DocItem.TextBox(b.x, b.y, b.w, b.h, runs(b.runs), b.upward) }))
     }
 
     /** Paragrafo di testo che va a capo (più righe nell'originale), non un'etichetta o un pezzo di riga. */
@@ -126,21 +130,10 @@ class DocTranslator(private val raw: (String) -> String) {
 
     private fun para(p: DocItem.Para): DocItem.Para =
         // Il testo tradotto può essere più lungo: le righe in posizione fissa diventano libere di andare a capo
-        p.copy(pieces = p.pieces.map { piece(it) }, frame = p.frame?.let { f -> floatArrayOf(f[0], f[1], max(f[2] * 1.4f, f[2] + 40f), f[3]) })
+        p.copy(pieces = p.pieces.map { piece(it) }, frame = if (p.align == DocItem.Align.CENTER) p.frame else p.frame?.let { f -> floatArrayOf(f[0], f[1], max(f[2] * 1.4f, f[2] + 40f), f[3]) })
 
-    /** Larghezza stimata di un testo (Arial e simili: circa mezzo corpo per carattere). */
-    private fun width(rs: List<DocItem.Run>) = rs.sumOf { r ->
-        r.text.sumOf { c ->
-            when {
-                c == ' ' -> 0.28
-                c.isUpperCase() -> if (c in "IJ") 0.3 else if (c in "MW") 0.85 else 0.68
-                c.isDigit() -> 0.56
-                c in "iljtf.,:;'!|()" -> 0.28
-                c in "mw" -> 0.8
-                else -> 0.52
-            }
-        } * r.sizePt * (if (r.bold) 1.06 else 1.0)
-    }.toFloat()
+    /** Larghezza stimata di un testo, con le misure del suo carattere. */
+    private fun width(rs: List<DocItem.Run>) = rs.sumOf { r -> (Widths.of(r.text, r.font, r.bold) * r.sizePt).toDouble() }.toFloat()
 
     /**
      * Righe con più pezzi affiancati (es. "INDIRIZZO: …   CAP: …   PROV: …"): se un pezzo tradotto non
@@ -202,38 +195,139 @@ class DocTranslator(private val raw: (String) -> String) {
 
     private fun grid(g: DocItem.Grid): DocItem.Grid = g.copy(
         growRows = true, // le righe si allungano se il testo tradotto va a capo
-        rows = g.rows.map { r ->
+        rows = g.rows.mapIndexed { r, row ->
             var col = 0
-            r.copy(cells = r.cells.map { c ->
+            row.copy(cells = row.cells.map { c ->
                 val w = g.cols.subList(col.coerceAtMost(g.cols.size), (col + c.span).coerceAtMost(g.cols.size)).sum()
+                val at = col
                 col += c.span
-                val ps = cellParas(c.paras)
-                // Una frase sola nata da più righe: deve restare in quel numero di righe
-                val fitted = if (ps.size == 1 && c.paras.size > 1) listOf(wrapFit(ps[0], joined(c.paras), w - 1f, c.paras.size))
-                else ps.mapIndexed { k, p -> c.paras.getOrNull(k)?.let { o -> wrapFit(p, o, w - 1f) } ?: p }
-                c.copy(paras = fitted)
+                // Testo a metà altezza nell'originale: resta a metà anche se la riga si allunga
+                val h = row.heightPt + (if (c.vMerge == 1) below(g, r, at) else 0f)
+                val text = c.paras.sumOf { (it.beforePt + it.linePt).toDouble() }.toFloat()
+                val first = c.paras.firstOrNull()
+                val middle = c.vMerge != 2 && first != null && first.beforePt > 1.5f && abs(first.beforePt - (h - text)) < max(3f, first.linePt * 0.45f)
+                val ps = if (middle) listOf(first!!.copy(beforePt = 0f)) + c.paras.drop(1) else c.paras
+                c.copy(paras = paragraphs(align(ps, w), w).map { wordFit(para(it), w) }, middle = middle)
             })
         },
     )
 
-    /** Le righe originali di una cella come un solo pezzo (per misurarne la larghezza totale). */
-    private fun joined(ps: List<DocItem.Para>): DocItem.Para =
-        ps[0].copy(pieces = listOf(DocItem.Piece(ps[0].pieces.firstOrNull()?.x ?: 0f, ps.flatMap { p -> p.pieces.flatMap { it.runs } })))
-
-    /** Le righe di una cella formano di solito una frase sola: si uniscono prima di tradurle. */
-    private fun cellParas(ps: List<DocItem.Para>): List<DocItem.Para> {
-        if (ps.size < 2 || ps.any { it.pieces.size != 1 } || ps.map { it.align }.distinct().size > 1) return ps.map { para(it) }
-        val runs = ArrayList<DocItem.Run>()
-        ps.forEachIndexed { k, p ->
-            val rs = p.pieces[0].runs
-            if (k > 0 && runs.isNotEmpty()) {
-                val last = runs.removeAt(runs.size - 1)
-                runs += if (last.text.endsWith("-") && last.text.length > 1) last else last.copy(text = last.text.trimEnd() + " ")
-            }
-            runs += rs
+    /** Altezza delle righe sotto [r] che continuano la cella unita nella colonna [at]. */
+    private fun below(g: DocItem.Grid, r: Int, at: Int): Float {
+        var sum = 0f
+        for (k in r + 1 until g.rows.size) {
+            var col = 0
+            if (g.rows[k].cells.none { c -> (col == at && c.vMerge == 2).also { col += c.span } }) break
+            sum += g.rows[k].heightPt
         }
-        val first = ps[0]
-        return listOf(first.copy(pieces = listOf(first.pieces[0].copy(runs = runs(merge(runs))))))
+        return sum
+    }
+
+    /** Se la parola più lunga non sta nella cella, il carattere si riduce quanto basta (non si spezzano le parole). */
+    private fun wordFit(p: DocItem.Para, w: Float): DocItem.Para {
+        val pc = p.pieces.lastOrNull() ?: return p
+        if (p.pieces.size > 2) return p
+        val avail = w - 2f - (if (p.align == DocItem.Align.LEFT) pc.x else 0f) - max(0f, p.rightPt)
+        val longest = pc.runs.maxOfOrNull { r -> r.text.split(' ', '-', '/').maxOfOrNull { Widths.of(it, r.font, r.bold) * r.sizePt } ?: 0f } ?: 0f
+        if (avail <= 6f || longest <= avail) return p
+        val f = (avail / longest).coerceAtLeast(0.6f)
+        return p.copy(linePt = p.linePt * max(f, 0.8f), pieces = p.pieces.map { q -> q.copy(runs = q.runs.map { it.copy(sizePt = (kotlin.math.floor(it.sizePt * f * 2f) / 2f).coerceAtLeast(4f)) }) })
+    }
+
+    private val bullet = ExactLayout.marker
+    private val bulletStart = Regex("^([-–—•▪]|[a-z]\\)|\\d{1,2}\\)) +(?=\\S)")
+
+    /**
+     * Le righe di una cella → i suoi paragrafi: una riga continua la precedente se quella arrivava fino al bordo
+     * (la parola dopo non ci sarebbe stata); pallini, spazi vuoti e righe corte cominciano un paragrafo nuovo.
+     */
+    private fun paragraphs(ps: List<DocItem.Para>, w: Float): List<DocItem.Para> {
+        if (ps.any { it.frame != null } || ps.size < 2 && ps.none { it.pieces.size == 1 && bulletStart.containsMatchIn(it.pieces[0].runs.joinToString("") { r -> r.text }) }) return ps
+        val out = ArrayList<DocItem.Para>()
+        var lastLine: DocItem.Para? = null
+        for (p0 in ps) {
+            val p = splitBullet(p0)
+            val prev = out.lastOrNull(); val ll = lastLine
+            val starts = p.pieces.size == 2 && bullet.matches(p.pieces[0].runs.joinToString("") { it.text }.trim())
+            val plain = p.pieces.size == 1
+            val join = prev != null && ll != null && plain && !starts && prev.align == p.align &&
+                (prev.pieces.size == 1 || prev.pieces.size == 2 && bullet.matches(prev.pieces[0].runs.joinToString("") { it.text }.trim())) &&
+                p.beforePt < p.linePt * 0.45f && abs(size(p) - size(ll)) <= max(1.2f, size(ll) * 0.22f) && run {
+                    val end = (if (p.align == DocItem.Align.LEFT) ll.pieces.last().x else 0f) + width(ll.pieces.last().runs)
+                    val word = p.pieces[0].runs.firstOrNull()?.let { r -> Widths.of(r.text.trim().substringBefore(' '), r.font, r.bold) * r.sizePt } ?: 0f
+                    // Margine interno della cella: quello dell'originale a sinistra vale anche a destra
+                    val tail = ll.pieces.last().runs.lastOrNull()?.text?.trimEnd()?.lastOrNull()
+                    // Minuscola dopo una riga senza punteggiatura finale: la frase continua
+                    val goesOn = p.pieces[0].runs.firstOrNull()?.text?.trimStart()?.firstOrNull()?.isLowerCase() == true && tail != null && tail !in ".;:"
+                    val inner = if (p.align == DocItem.Align.LEFT) min(p.pieces[0].x, 6f) else 4f
+                    goesOn || end + word * 0.95f + 1.5f > w - inner || ll.pieces.last().runs.lastOrNull()?.text?.trimEnd()?.endsWith("-") == true
+                }
+            if (!join) out += p
+            else {
+                val body = prev!!.pieces.last()
+                val runs = ArrayList(body.runs)
+                val last = runs.removeAt(runs.size - 1)
+                val t = last.text.trimEnd()
+                val next = p.pieces[0].runs.firstOrNull()?.text?.trimStart()?.firstOrNull()
+                runs += when {
+                    t.endsWith("-") && t.length > 1 && next?.isLowerCase() == true -> last.copy(text = if (ExactLayout.compound.containsMatchIn(t)) t else t.dropLast(1))
+                    t.endsWith("/") -> last.copy(text = t)
+                    else -> last.copy(text = "$t ")
+                }
+                runs += p.pieces[0].runs
+                out[out.size - 1] = prev.copy(pieces = prev.pieces.dropLast(1) + body.copy(runs = merge(runs)))
+            }
+            lastLine = p
+        }
+        return out.map { p -> uniform(p) }
+    }
+
+    private fun size(p: DocItem.Para) = p.pieces.lastOrNull()?.runs?.maxOfOrNull { it.sizePt } ?: 0f
+
+    /** Un paragrafo nato da più righe misurate una per una: un corpo solo (il più usato). */
+    private fun uniform(p: DocItem.Para): DocItem.Para {
+        val runs = p.pieces.lastOrNull()?.runs ?: return p
+        val main = runs.filter { it.raisePt == 0f }.groupBy { it.sizePt }.maxByOrNull { e -> e.value.sumOf { it.text.length } }?.key ?: return p
+        return p.copy(pieces = p.pieces.dropLast(1).map { q -> q.copy(runs = q.runs.map { it.copy(sizePt = main) }) } +
+            p.pieces.last().copy(runs = merge(runs.map { if (it.raisePt == 0f) it.copy(sizePt = main) else it })))
+    }
+
+    /** Elenco, titolo numerato o nota: il segno e il suo testo (che può andare a capo con il rientro). */
+    private fun hanging(p: DocItem.Para) = p.align == DocItem.Align.LEFT && when (p.pieces.size) {
+        1 -> p.firstLinePt == 0f && bulletStart.containsMatchIn(p.pieces[0].runs.joinToString("") { it.text })
+        2 -> p.pieces[1].align == DocItem.Align.LEFT && bullet.matches(p.pieces[0].runs.joinToString("") { it.text }.trim())
+        else -> false
+    }
+
+    /**
+     * Righe di una cella centrate (o tutte allineate a sinistra): misurate una per una qualcuna sembra diversa.
+     * Si decide per la cella intera.
+     */
+    private fun align(ps: List<DocItem.Para>, w: Float): List<DocItem.Para> {
+        if (ps.size < 2 || ps.any { it.pieces.size != 1 || it.firstLinePt != 0f || bulletStart.containsMatchIn(it.pieces[0].runs.joinToString("") { r -> r.text }) }) return ps
+        val left = ps.map { p -> val n = width(p.pieces[0].runs); when (p.align) { DocItem.Align.CENTER -> (w - n) / 2f; DocItem.Align.RIGHT -> w - p.rightPt - n; else -> p.pieces[0].x } }
+        val mid = ps.indices.map { left[it] + width(ps[it].pieces[0].runs) / 2f }
+        fun dev(a: List<Float>): Float { val m = a.sorted()[a.size / 2]; return a.map { abs(it - m) }.max() }
+        val size = size(ps[0])
+        return when {
+            dev(mid) < size * 0.75f && dev(mid) < dev(left) -> ps.map { p -> p.copy(align = DocItem.Align.CENTER, rightPt = 0f, pieces = listOf(p.pieces[0].copy(x = 0f))) }
+            dev(left) < size * 0.5f -> { val x = left.sorted()[left.size / 2]; ps.map { p -> p.copy(align = DocItem.Align.LEFT, rightPt = 0f, pieces = listOf(p.pieces[0].copy(x = x))) } }
+            else -> ps
+        }
+    }
+
+    /** "— testo" in un pezzo solo → trattino e testo separati, con il rientro delle righe dopo. */
+    private fun splitBullet(p: DocItem.Para): DocItem.Para {
+        if (p.pieces.size == 2 && bullet.matches(p.pieces[0].runs.joinToString("") { it.text }.trim()) && p.firstLinePt == 0f && p.align == DocItem.Align.LEFT)
+            return p.copy(pieces = listOf(p.pieces[0].copy(x = p.pieces[1].x), p.pieces[1]), firstLinePt = p.pieces[0].x - p.pieces[1].x)
+        if (p.pieces.size != 1) return p
+        val first = p.pieces[0].runs.firstOrNull() ?: return p
+        val m = bulletStart.find(first.text) ?: return p
+        val mark = m.value.trim()
+        val x = p.pieces[0].x
+        val at = x + Widths.of(m.value, first.font, first.bold) * first.sizePt
+        val rest = listOf(first.copy(text = first.text.substring(m.value.length))) + p.pieces[0].runs.drop(1)
+        return p.copy(align = DocItem.Align.LEFT, pieces = listOf(DocItem.Piece(at, listOf(first.copy(text = mark))), DocItem.Piece(at, rest)), firstLinePt = x - at)
     }
 
     private fun merge(rs: List<DocItem.Run>): List<DocItem.Run> {

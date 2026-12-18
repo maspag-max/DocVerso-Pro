@@ -26,6 +26,8 @@ class MiniDocxWriter(private val pageWidthMm: Float = 210f, private val pageHeig
         val type: String = "nextPage",
         /** Colonne (larghezze e spazi in twip); vuota = una colonna. */
         val cols: List<Int> = emptyList(), val gaps: List<Int> = emptyList(),
+        /** Riferimento alla testatina con la filigrana (vuoto = nessuna). */
+        val header: String = "",
     ) {
         fun xml(): String {
             val orient = if (w > h) " w:orient=\"landscape\"" else ""
@@ -34,11 +36,20 @@ class MiniDocxWriter(private val pageWidthMm: Float = 210f, private val pageHeig
                 cols.forEachIndexed { i, cw -> append("<w:col w:w=\"$cw\"").append(if (i < cols.size - 1) " w:space=\"${gaps.getOrElse(i) { 0 }}\"" else "").append("/>") }
                 append("</w:cols>")
             }
-            return "<w:sectPr><w:type w:val=\"$type\"/><w:pgSz w:w=\"$w\" w:h=\"$h\"$orient/><w:pgMar w:top=\"$top\" w:right=\"$right\" w:bottom=\"$bottom\" w:left=\"$left\" w:header=\"0\" w:footer=\"0\" w:gutter=\"0\"/>$c</w:sectPr>"
+            return "<w:sectPr>$header<w:type w:val=\"$type\"/><w:pgSz w:w=\"$w\" w:h=\"$h\"$orient/><w:pgMar w:top=\"$top\" w:right=\"$right\" w:bottom=\"$bottom\" w:left=\"$left\" w:header=\"0\" w:footer=\"0\" w:gutter=\"0\"/>$c</w:sectPr>"
         }
     }
     private val defaultSect get() = Sect(pageW, pageH, margin, margin, margin, margin)
     private var sect: Sect? = null
+
+    private var marks: List<ByteArray> = emptyList()
+    /** Filigrana dietro al testo di ogni pagina, una volta sola nel file. [sideways] = per le pagine orizzontali. */
+    fun watermark(png: ByteArray, sideways: ByteArray?) { marks = listOfNotNull(png, sideways) }
+    private fun headerRef(w: Int, h: Int): String {
+        if (marks.isEmpty()) return ""
+        val k = if (w > h) 2 else 1
+        return if (k > marks.size) "" else "<w:headerReference w:type=\"default\" r:id=\"rIdHdr$k\"/>"
+    }
 
     private fun tw(pt: Float) = (pt * 20f).roundToInt()
 
@@ -165,7 +176,7 @@ class MiniDocxWriter(private val pageWidthMm: Float = 210f, private val pageHeig
     // ------------------------------------------------------------ pagine esatte (PDF digitali)
 
     private fun exactPage(p: DocItem.ExactPage) {
-        val s = Sect(tw(p.widthPt), tw(p.heightPt), tw(p.marginT), tw(p.marginR), tw(p.marginB), tw(p.marginL))
+        val s = Sect(tw(p.widthPt), tw(p.heightPt), tw(p.marginT), tw(p.marginR), tw(p.marginB), tw(p.marginL), header = headerRef(tw(p.widthPt), tw(p.heightPt)))
         sect = s
         val anchors = StringBuilder()
         for (a in p.anchors) anchors.append(anchor(a))
@@ -174,11 +185,14 @@ class MiniDocxWriter(private val pageWidthMm: Float = 210f, private val pageHeig
         // le altre continuano sulla stessa pagina
         var first = true
         val lastMark = p.blocks.indexOfLast { it is DocItem.SectionMark }
+        // Linee e immagini fisse stanno nel primo paragrafo del testo (non in una riga a posizione fissa, che le nasconderebbe)
+        val holder = p.blocks.indexOfFirst { it is DocItem.Para && it.frame == null || it is DocItem.InlinePic }
+        if (holder < 0 && anchors.isNotEmpty()) exactPara(DocItem.Para(emptyList(), 0f, 0.6f), anchors.toString())
         p.blocks.forEachIndexed { i, b ->
             when (b) {
-                is DocItem.Para -> exactPara(b, if (i == 0) anchors.toString() else "")
+                is DocItem.Para -> exactPara(b, if (i == holder) anchors.toString() else "")
                 is DocItem.Grid -> grid(b)
-                is DocItem.InlinePic -> inlinePic(b, if (i == 0) anchors.toString() else "")
+                is DocItem.InlinePic -> inlinePic(b, if (i == holder) anchors.toString() else "")
                 is DocItem.ColumnBreak -> body.append("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/><w:rPr><w:sz w:val=\"2\"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val=\"2\"/></w:rPr><w:br w:type=\"column\"/></w:r></w:p>")
                 is DocItem.SectionMark -> {
                     // La sezione si descrive alla sua fine: colonne della fascia appena finita
@@ -232,13 +246,21 @@ class MiniDocxWriter(private val pageWidthMm: Float = 210f, private val pageHeig
             p.align == DocItem.Align.RIGHT -> pPr.append("<w:jc w:val=\"right\"/>")
             else -> pPr.append("<w:jc w:val=\"left\"/>")
         }
+        val heading = if (p.frame == null) links.headingOf(p) else null
+        heading?.level?.let { pPr.append("<w:outlineLvl w:val=\"$it\"/>") }
         // Il segno di paragrafo non deve allargare la riga
         val markSize = first?.runs?.firstOrNull()?.sizePt ?: 1f
         pPr.append("<w:rPr><w:sz w:val=\"${(markSize * 2).roundToInt().coerceAtLeast(2)}\"/></w:rPr>")
         body.append("<w:p><w:pPr>").append(pPr).append("</w:pPr>").append(extra)
+        heading?.let { if (links.place(it.key)) { val id = ++anchorId; body.append("<w:bookmarkStart w:id=\"$id\" w:name=\"${it.name}\"/><w:bookmarkEnd w:id=\"$id\"/>") } }
         p.pieces.forEachIndexed { k, piece ->
             if (k > 0) body.append("<w:r>").append(rPr(piece.runs.firstOrNull() ?: DocItem.Run("", null, markSize))).append("<w:tab/></w:r>")
-            for (r in piece.runs) body.append("<w:r>").append(rPr(r, p.condensePt)).append("<w:t xml:space=\"preserve\">").append(escape(r.text)).append("</w:t></w:r>")
+            for (r in piece.runs) for ((text, target) in links.split(r.text, heading?.key)) {
+                val q = if (target == null) r else if (links.styled) r.copy(color = 0x3A2C8F, underline = true) else r
+                if (target != null) body.append("<w:hyperlink w:anchor=\"$target\" w:history=\"1\">")
+                body.append("<w:r>").append(rPr(q, p.condensePt)).append("<w:t xml:space=\"preserve\">").append(escape(text)).append("</w:t></w:r>")
+                if (target != null) body.append("</w:hyperlink>")
+            }
         }
         body.append("</w:p>")
     }
@@ -268,7 +290,7 @@ class MiniDocxWriter(private val pageWidthMm: Float = 210f, private val pageHeig
                 body.append("<w:tcBorders>").append(border("top", c.top, c.borderColor)).append(border("left", c.left, c.borderColor))
                     .append(border("bottom", c.bottom, c.borderColor)).append(border("right", c.right, c.borderColor)).append("</w:tcBorders>")
                 c.shading?.let { body.append("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"${hex(it)}\"/>") }
-                body.append("<w:vAlign w:val=\"top\"/></w:tcPr>")
+                body.append("<w:vAlign w:val=\"${if (c.middle) "center" else "top"}\"/></w:tcPr>")
                 if (c.paras.isEmpty()) body.append("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/><w:rPr><w:sz w:val=\"2\"/></w:rPr></w:pPr></w:p>")
                 else c.paras.forEach { exactPara(it) }
                 body.append("</w:tc>")
@@ -294,6 +316,10 @@ class MiniDocxWriter(private val pageWidthMm: Float = 210f, private val pageHeig
     }
 
     private var anchorId = 1000
+
+    private var links = CrossLinks()
+    /** Cerca titoli, tabelle e figure del documento: i rimandi nel testo ("vedere 5.2.1", "Figura 3") diventano cliccabili. */
+    fun linkReferences(pages: List<List<DocItem>>, styled: Boolean) { links = CrossLinks.of(pages, styled) }
 
     private fun anchor(a: DocItem.Anchor): String {
         val ext = if (a.png) "png" else "jpg"
@@ -342,7 +368,7 @@ class MiniDocxWriter(private val pageWidthMm: Float = 210f, private val pageHeig
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Calibri" w:cs="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="it-IT"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"""
 
         val contentTypes = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpg" ContentType="image/jpeg"/><Default Extension="png" ContentType="image/png"/><Default Extension="json" ContentType="application/json"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>"""
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpg" ContentType="image/jpeg"/><Default Extension="png" ContentType="image/png"/><Default Extension="json" ContentType="application/json"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>${marks.indices.joinToString("") { "<Override PartName=\"/word/header${it + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>" }}<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>"""
 
         val extraRels = attachments.indices.joinToString("") { i ->
             "<Relationship Id=\"rIdDocVerso${i + 1}\" Type=\"https://github.com/maspag-max/DocVerso/analysis\" Target=\"${attachments[i].first}\"/>"
@@ -354,7 +380,7 @@ class MiniDocxWriter(private val pageWidthMm: Float = 210f, private val pageHeig
             "<Relationship Id=\"rIdImg${i + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/image${i + 1}.${images[i].second}\"/>"
         }
         val docRels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>$imageRels</Relationships>"""
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>${marks.indices.joinToString("") { "<Relationship Id=\"rIdHdr${it + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header${it + 1}.xml\"/>" }}$imageRels</Relationships>"""
 
         val core = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>${escape(title)}</dc:title><dc:creator>DocVerso - Massimo Spagnuolo</dc:creator></cp:coreProperties>"""
@@ -367,6 +393,16 @@ class MiniDocxWriter(private val pageWidthMm: Float = 210f, private val pageHeig
         put("word/document.xml", document)
         put("word/styles.xml", styles)
         put("word/_rels/document.xml.rels", docRels)
+        marks.forEachIndexed { i, png ->
+            val (pw, ph) = if (i == 0) pageW to pageH else pageH to pageW
+            val cx = pw * 635L; val cy = ph * 635L
+            put("word/header${i + 1}.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\">" +
+                "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/></w:pPr><w:r><w:drawing><wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" relativeHeight=\"1\" behindDoc=\"1\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos x=\"0\" y=\"0\"/>" +
+                "<wp:positionH relativeFrom=\"page\"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"page\"><wp:posOffset>0</wp:posOffset></wp:positionV>" +
+                "<wp:extent cx=\"$cx\" cy=\"$cy\"/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/><wp:wrapNone/><wp:docPr id=\"${i + 1}\" name=\"Filigrana\"/><wp:cNvGraphicFramePr/>" + graphic(1, "png", cx, cy) + "</wp:anchor></w:drawing></w:r></w:p></w:hdr>")
+            put("word/_rels/header${i + 1}.xml.rels", "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rIdImg1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/filigrana${i + 1}.png\"/></Relationships>")
+            out += "word/media/filigrana${i + 1}.png" to png
+        }
         images.forEachIndexed { i, (bytes, ext) -> out += "word/media/image${i + 1}.$ext" to bytes }
         attachments.forEach { out += it }
         return out

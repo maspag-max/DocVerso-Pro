@@ -1,9 +1,12 @@
 import './style.css';
 import { setPasswordAsker } from './pdfjs';
 import { baseName, imagesToDocx, imagesToPdf, pdfToDocx, pdfToImages, type OutFile, type PageSize } from './convert';
-import { getOcr, ocrAvailable } from './ocr';
+import { closeOcr, getOcr, ocrAvailable } from './ocr';
 import { AUTO, LANGUAGES, makeTranslate, translationAvailable, type Engine } from './translate';
+import { assistantTranslate } from './assistant';
+import { checkGemma } from './gemma';
 import { BUILTIN_GLOSSARY, DEFAULT_GLOSSARY, builtinCount, glossaryEnabled, loadGlossaryText, parseGlossary, saveGlossaryText, setGlossaryEnabled } from './glossary';
+import type { TranslateBatch } from './pdf/pdfToWord';
 import { docxTranslate } from './docx';
 import { officeStatus, officeToPdf, type OfficeStatus } from './office';
 
@@ -132,7 +135,7 @@ function why(c: Choice): string {
 // Office del computer: si chiede al server locale all'avvio, poi si aggiornano le scelte
 officeStatus().then(s => { office = s; render(); });
 let selected = '';
-const prefs = { dpi: 200, page: 'a4' as PageSize, from: AUTO, to: 'it', engine: 'veloce' as Engine };
+const prefs = { dpi: 200, page: 'a4' as PageSize, from: AUTO, to: 'it', engine: 'veloce' as Engine | 'claude' };
 try { Object.assign(prefs, JSON.parse(localStorage.getItem('docverso-prefs') ?? '{}')); } catch { /* idem */ }
 const savePrefs = () => { try { localStorage.setItem('docverso-prefs', JSON.stringify(prefs)); } catch { /* idem */ } };
 
@@ -155,8 +158,17 @@ function renderExtra(c: Choice | undefined) {
     const langs = LANGUAGES.map(l => [l.code, l.name] as [string, string]);
     box.append(select('Da', [[AUTO, 'Rileva automaticamente'], ...langs], prefs.from, v => { prefs.from = v; savePrefs(); }));
     box.append(select('A', langs, prefs.to, v => { prefs.to = v; savePrefs(); }));
-    box.append(select('Traduzione', [['veloce', 'Veloce (Bergamot)'], ['accurata', 'Accurata (TranslateGemma, lenta)']], prefs.engine, v => { prefs.engine = v as Engine; savePrefs(); }));
-    box.append(glossaryBox());
+    const note = document.createElement('p'); note.className = 'bynote';
+    const glossary = glossaryBox();
+    const show = () => {
+      note.hidden = prefs.engine === 'veloce'; glossary.hidden = prefs.engine === 'claude';
+      note.textContent = prefs.engine === 'claude'
+        ? 'La traduzione migliore, in due passaggi: DocVerso ti dà un file di testo da far tradurre a Claude e poi rimette tutto al suo posto nel Word. Il testo esce dal computer.'
+        : 'Tutto sul computer, con la scheda grafica: è lenta. Per un documento lungo prova prima poche pagine.';
+    };
+    box.append(select('Traduzione', [['veloce', 'Veloce (Bergamot)'], ['accurata', 'Accurata (TranslateGemma, lenta)'], ['claude', 'Con Claude (qualità migliore)']], prefs.engine, v => { prefs.engine = v as Engine | 'claude'; savePrefs(); show(); }));
+    box.append(note, glossary);
+    show();
   }
 }
 
@@ -231,7 +243,13 @@ const langSuffix = () => prefs.to.toUpperCase();
 async function run(): Promise<OutFile[]> {
   const f = files[0];
   const status = (m: string) => progress(0, 1, m);
-  const translate = () => makeTranslate(prefs.from, prefs.to, status, prefs.engine);
+  const engine = prefs.engine;
+  if (engine === 'accurata' && selected.endsWith('-tr')) { status('Controllo della traduzione accurata…'); await checkGemma(); }
+  const translate = (): TranslateBatch => {
+    if (engine === 'claude') return assistantTranslate(baseName(f.name), prefs.to, makeTranslate(prefs.from, prefs.to, status));
+    const tr = makeTranslate(prefs.from, prefs.to, status, engine);
+    return engine === 'accurata' ? async (texts, p) => { await closeOcr(); return tr(texts, p); } : tr;
+  };
   switch (selected) {
     case 'pdf-word': return [await pdfToDocx(f, { ocr: getOcr(prefs.from), progress })];
     case 'pdf-word-tr': return [await pdfToDocx(f, { ocr: getOcr(prefs.from), translate: translate(), suffix: langSuffix(), progress })];

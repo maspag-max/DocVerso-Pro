@@ -76,8 +76,10 @@ object ScanExact {
         var d = -3.0
         while (d <= 3.0001) { val s = score(d); if (s > bestS) { bestS = s; best = d }; d += 0.25 }
         // Affinamento intorno al migliore
+        // (i limiti sono fissi: se seguissero il migliore, un disegno con linee oblique trascinerebbe l'angolo lontano)
+        val to = best + 0.25001
         var lo = best - 0.25
-        while (lo <= best + 0.25001) { val s = score(lo); if (s > bestS) { bestS = s; best = lo }; lo += 0.05 }
+        while (lo <= to) { val s = score(lo); if (s > bestS) { bestS = s; best = lo }; lo += 0.05 }
         return if (abs(best) < 0.08) 0f else best.toFloat()
     }
 
@@ -229,6 +231,8 @@ object ScanExact {
         val gw = w / cell; val gh = h / cell
         if (gw < 2 || gh < 2) return emptyList()
         val color = IntArray(gw * gh) { -1 }
+        // Grigi: solo su carta davvero bianca (PDF puliti), altrimenti sono ombre della scansione
+        val (paper, _) = paperAndThreshold(px)
         for (gy in 0 until gh) for (gx in 0 until gw) {
             var r = 0; var g = 0; var b = 0; var n = 0
             var mn = 255; var mx = 0
@@ -240,7 +244,8 @@ object ScanExact {
             r /= n; g /= n; b /= n
             val hi = maxOf(r, g, b); val lo = minOf(r, g, b)
             // Colorata (non bianca né grigia), chiara e uniforme
-            if (mx - mn < 40 && hi - lo >= 12 && lum((r shl 16) or (g shl 8) or b) > 140) color[gy * gw + gx] = ((r shr 4) shl 8) or ((g shr 4) shl 4) or (b shr 4)
+            val grey = hi - lo < 12 && paper >= 246 && mx - mn < 14 && hi <= paper - 12 && lo > 150
+            if (mx - mn < 40 && (hi - lo >= 12 || grey) && lum((r shl 16) or (g shl 8) or b) > 140) color[gy * gw + gx] = ((r shr 4) shl 8) or ((g shr 4) shl 4) or (b shr 4)
         }
         val seen = BooleanArray(gw * gh)
         val out = ArrayList<ExactLayout.Box>()
@@ -327,7 +332,14 @@ object ScanExact {
      * Ricostruisce la pagina. [cropJpeg] ritaglia una zona (pixel) e la restituisce in JPEG (foto, loghi, timbri).
      * Misura della pagina: A4 (o Letter) se le proporzioni corrispondono, altrimenti larga quanto un A4.
      */
-    fun build(scan: ScanPage, px: IntArray, words: List<OcrWord>, cropJpeg: (ScanPage.Rect) -> ByteArray?): DocItem.ExactPage {
+    fun build(
+        scan: ScanPage, px: IntArray, words: List<OcrWord>,
+        /** Figure già ritagliate (diagrammi, grafici, formule), in pixel: le loro scritte non sono in [words]. */
+        figures: List<ExactLayout.Pic> = emptyList(),
+        /** Carattere del documento (famiglia Word). */
+        fontName: String = "Arial",
+        cropJpeg: (ScanPage.Rect) -> ByteArray?,
+    ): DocItem.ExactPage {
         val w = scan.width; val h = scan.height
         val ratio = h.toFloat() / w
         val (pw, ph) = when {
@@ -365,7 +377,7 @@ object ScanExact {
             // o "parola" senza lettere né cifre. Le parole lette con sicurezza restano anche se in grassetto.
             val letters = it.text.count { c -> c.isLetterOrDigit() }
             // Trattino di un elenco o di una frase (corto, basso e largo): è testo, non una macchia
-            if (it.text.trim() in setOf("-", "–", "—", "‒", "−") && hh < medH * 0.45f && ww > hh * 1.3f) { good += OcrWord("-", it.l, it.t, it.r, it.b, it.line, it.base, it.confidence); continue }
+            if (it.text.trim() in setOf("-", "–", "—", "‒", "−") && hh < medH * 0.45f && ww > hh * 1.3f) { good += OcrWord(if (ww > medH * 0.8f) "—" else "-", it.l, it.t, it.r, it.b, it.line, it.base, it.confidence); continue }
             if ((ink >= 0.6f && it.confidence < 80f && letters <= 3) || ink >= 0.85f || (ink >= 0.5f && letters == 0)) continue
             good += it
         }
@@ -409,6 +421,7 @@ object ScanExact {
             val jpeg = cropJpeg(r) ?: continue
             pics += ExactLayout.Pic(jpeg, r.l * s, r.t * s, (r.l + r.w) * s, (r.t + r.h) * s)
         }
+        for (f in figures) pics += ExactLayout.Pic(f.jpeg, f.l * s, f.t * s, f.r * s, f.b * s)
         val inPic = { x: Float, y: Float -> regions.any { x >= it.l && x <= it.l + it.w && y >= it.t && y <= it.t + it.h } }
         val text = good.filter { !inPic((it.l + it.r) / 2f, (it.t + it.b) / 2f) }
         note("parole OCR ${words.size}, dopo macchie ${good.size}, fuori dalle foto ${text.size}; zone foto ${regions.map { "${it.l},${it.t} ${it.w}x${it.h}" }}")
@@ -421,40 +434,74 @@ object ScanExact {
         val onBox = HashSet<OcrWord>()
         for (wd in text) if (boxLike.matches(wd.text) && boxes.any { c ->
                 val ow = min(c.r, wd.r) - max(c.l, wd.l); val oh = min(c.b, wd.b) - max(c.t, wd.t)
-                ow > 0 && oh > 0 && ow * oh >= (wd.r - wd.l) * (wd.b - wd.t) * 0.4f }) onBox += wd
+                // (o la casella è quasi tutta dentro una "parola" senza lettere vere, come "oO")
+                ow > 0 && oh > 0 && (ow * oh >= (wd.r - wd.l) * (wd.b - wd.t) * 0.4f || ow * oh >= (c.r - c.l) * (c.b - c.t) * 0.7f) }) onBox += wd
         val words2 = text.filter { it !in onBox }
 
         // Righe di Tesseract divise dove c'è un grande vuoto (titolo a sinistra, numero di modulo a destra)
         class Seg(val ws: List<OcrWord>, val para: Int)
         val segs = ArrayList<Seg>()
+        val marker = Regex("^([-–—•]|[a-z]\\)|\\d{1,2}\\)|[A-Z]?\\d{0,2}(\\.\\d{1,2}){1,5}|(NOTE|NOTA|EXAMPLE|ESEMPIO)( \\d{1,2})?)$")
         for ((line, ws) in words2.groupBy { it.line }) {
             val sorted = ws.sortedBy { it.l }
             val hMed = sorted.map { it.b - it.t }.sorted()[sorted.size / 2]
             var cur = arrayListOf(sorted[0])
             for (k in 1 until sorted.size) {
-                if (sorted[k].l - cur.last().r > hMed * 3f) { segs += Seg(cur, line / 100); cur = arrayListOf() }
+                // Inizio di elenco ("—", "a)", "5.2.1", "NOTE 1") staccato dal testo: pezzo a sé, così il rientro resta quello vero
+                val lead = k <= 2 && marker.matches(cur.joinToString(" ") { it.text }) && sorted[k].l - cur.last().r > hMed * 0.75f
+                if (lead || sorted[k].l - cur.last().r > hMed * 3f) { segs += Seg(cur, line / 100); cur = arrayListOf() }
                 cur += sorted[k]
             }
             segs += Seg(cur, line / 100)
         }
-        val inks = words2.map { inkFraction(it.l, it.t, it.r, it.b) }.sorted()
-        val medInk = if (inks.isEmpty()) 0.2f else inks[inks.size / 2]
-        // Immagini a bassa risoluzione (lettere piccole in pixel, contorni sfumati): fra normale e grassetto
-        // la differenza d'inchiostro è minore
-        val boldRatio = if (medH < 22f) 1.2f else 1.32f
-        val fonts = listOf(ExactLayout.Font("Arial", false, false), ExactLayout.Font("Arial", true, false), ExactLayout.Font("Segoe UI Symbol", false, false))
+        // Grassetto: spessore delle aste (tratto orizzontale tipico delle lettere) rispetto al corpo. Trattini e
+        // punteggiatura non contano: la sola quantità d'inchiostro scambiava per grassetti gli elenchi
+        val (paperC, _) = paperAndThreshold(px)
+        val paperL = paperC.coerceAtLeast(60)
+        fun stem(ws: List<OcrWord>): Float {
+            val runs = ArrayList<Float>()
+            for (wd in ws) {
+                if (wd.text.none { it.isLetterOrDigit() }) continue
+                val x0 = wd.l.toInt().coerceIn(0, w - 1); val x1 = wd.r.toInt().coerceIn(x0 + 1, w)
+                val y0 = wd.t.toInt().coerceIn(0, h - 1); val y1 = wd.b.toInt().coerceIn(y0 + 1, h)
+                val limit = (y1 - y0) * 0.45f
+                for (y in y0 until y1) {
+                    var sum = 0f; var peak = 0f
+                    for (x in x0..x1) {
+                        val d = if (x == x1) 0f else (1f - lum(px[y * w + x]) / paperL.toFloat()).coerceIn(0f, 1f)
+                        if (d > 0.12f) { sum += d; peak = max(peak, d) } else { if (peak > 0.5f && sum < limit) runs += sum; sum = 0f; peak = 0f }
+                    }
+                }
+            }
+            if (runs.size < 8) return 0f
+            runs.sort(); return runs[runs.size / 2]
+        }
+        val fonts = listOf(ExactLayout.Font(fontName, false, false), ExactLayout.Font(fontName, true, false), ExactLayout.Font("Segoe UI Symbol", false, false))
 
         class Measured(val seg: Seg, val base: Float, val sizeH: Float, val sizeW: Float, val bold: Boolean)
-        val measured = segs.map { sg ->
+        class Raw(val sg: Seg, val base: Float, val sizeH: Float, val stem: Float)
+        val raw = segs.map { sg ->
             val ws = sg.ws
-            val base = ws.mapNotNull { it.base }.sorted().let { if (it.isEmpty()) null else it[it.size / 2] } ?: ws.map { it.b }.sorted()[ws.size / 2]
+            val base = ws.mapNotNull { o -> o.base?.takeIf { it > o.t + (o.b - o.t) * 0.55f } }.sorted().let { if (it.isEmpty()) null else it[it.size / 2] } 
+                // Senza linea di base: il fondo della parola, meno la coda di "g", "p", "y"…
+                ?: ws.map { o -> if (o.text.any { it in "gjpqyç,;()[]" }) o.b - (o.b - o.t) * (if (o.text.any { it in "gjpqy()[]" }) 0.23f else 0.1f) else o.b }.sorted()[ws.size / 2]
             // Corpo dall'altezza: dalla cima delle lettere più alte alla linea di base ≈ 72% del corpo
             val top = ws.map { it.t }.sorted().let { it[min(it.size - 1, it.size / 5)] }
-            val sizeH = ((base - top) / 0.72f).coerceAtLeast(4f) * s
+            // Solo lettere basse ("sensors", "a"): la loro altezza è quella della x, non delle maiuscole
+            val low = ws.none { w -> w.text.any { c -> c.isUpperCase() || c.isDigit() || c in "bdfhijklt()[]/|!?ß" } }
+            val sizeH = ((base - top) / (if (low) (if (fontName == "Arial") 0.53f else 0.48f) else if (fontName == "Arial") 0.72f else 0.675f)).coerceAtLeast(4f) * s
+            Raw(sg, base, sizeH, stem(ws) * s / sizeH)
+        }
+        // Spessore del testo normale della pagina: quello di un quarto del testo (i grassetti sono di più solo nelle copertine)
+        val stems = raw.filter { it.stem > 0f }.flatMap { r -> List(r.sg.ws.sumOf { it.text.length }.coerceAtMost(200)) { r.stem } }.sorted()
+        val normal = if (stems.isEmpty()) 0.1f else min(stems[stems.size / 4], if (fontName == "Arial") 0.104f else 0.092f) // pagina tutta in grassetto
+        val measured = raw.map { rw ->
+            val sg = rw.sg; val ws = sg.ws; val base = rw.base; val sizeH = rw.sizeH
+            note("asta ${(rw.stem * 1000).roundToInt()} normale ${(normal * 1000).roundToInt()} | ${ws.joinToString(" ") { it.text }.take(50)}")
             // Corpo dalla larghezza: il testo in Arial deve occupare quanto nell'originale (i caratteri veri sono spesso più stretti)
             val real = ws.sumOf { ((it.r - it.l) * s).toDouble() }.toFloat()
-            val bold = ws.map { inkFraction(it.l, it.t, it.r, it.b) }.average().toFloat() > medInk * boldRatio && ws.size <= 12
-            val est = ws.sumOf { Widths.arial(it.text, bold).toDouble() }.toFloat()
+            val bold = rw.stem > normal * 1.25f
+            val est = ws.sumOf { Widths.of(it.text, fontName, bold).toDouble() }.toFloat()
             val sizeW = if (est > 0f) real / est else sizeH
             Measured(sg, base, sizeH, sizeW, bold)
         }
@@ -469,21 +516,29 @@ object ScanExact {
         val weights = HashMap<Float, Int>()
         for (m in measured) { val k = (min(m.sizeH, m.sizeW * 1.03f) * 2f).roundToInt() / 2f; weights[k] = (weights[k] ?: 0) + m.seg.ws.sumOf { it.text.length } }
         val totalW = weights.values.sum().coerceAtLeast(1)
-        val common = weights.entries.filter { it.value >= totalW * 0.08f }.sortedByDescending { it.value }.take(4).map { it.key }
+        // Corpi quasi uguali (11 e 11,5) sono lo stesso: la media pesata, a mezzi punti
+        val groups = ArrayList<MutableList<Map.Entry<Float, Int>>>()
+        for (e in weights.entries.sortedByDescending { it.value }) (groups.firstOrNull { abs(it[0].key - e.key) <= it[0].key * 0.08f } ?: ArrayList<Map.Entry<Float, Int>>().also { groups += it }) += e
+        val common = groups.filter { g -> g.sumOf { it.value } >= totalW * 0.06f }.take(4).map { g -> (g.sumOf { (it.key * it.value).toDouble() } / g.sumOf { it.value } * 2).roundToInt() / 2f }
         fun snap(v: Float): Float {
             val c = common.minByOrNull { abs(it - v) } ?: return v
             return if (abs(c - v) <= c * 0.2f) c else v
         }
-        fun lone(m: Measured) = m.seg.ws.size == 1 && m.seg.ws[0].text in setOf("-", "•", "–")
+        fun lone(m: Measured) = m.seg.ws.size <= 2 && marker.matches(m.seg.ws.joinToString(" ") { it.text })
         for (m in measured) {
-            val mate = if (lone(m)) measured.filter { o -> o !== m && !lone(o) && abs(o.base - m.base) < o.sizeH / s * 0.4f && o.seg.ws.minOf { it.l } > m.seg.ws[0].r }.minByOrNull { o -> o.seg.ws.minOf { it.l } } else null
+            val mate = if (lone(m)) measured.filter { o -> o !== m && !lone(o) && abs(o.base - m.base) < o.sizeH / s * 0.4f && o.seg.ws.minOf { it.l }.let { l -> l > m.seg.ws.last().r && l - m.seg.ws.last().r < o.sizeH / s * 6f } }.minByOrNull { o -> o.seg.ws.minOf { it.l } } else null
             val peers = byPara[(mate ?: m).seg.para].orEmpty().filter { abs(it.sizeH - (mate ?: m).sizeH) < (mate ?: m).sizeH * 0.25f }
             val hs = peers.map { it.sizeH }.sorted()
             val sizeH = if (hs.isEmpty()) (mate ?: m).sizeH else hs[hs.size / 2]
             val sizeW = if (mate != null) mate.sizeW else if (m.seg.ws.sumOf { it.text.length } >= 4) m.sizeW else sizeH
             val size = snap((min(sizeH, sizeW * 1.03f) * 2f).roundToInt() / 2f)
             note("riga ${m.seg.ws.joinToString(" ") { it.text }.take(40)}: corpo ${size} (H ${sizeH}, W ${sizeW}) base ${m.base * s}")
-            for (wd in m.seg.ws) glyphs += ExactLayout.Glyph(wd.text, wd.l * s, m.base * s, (wd.r - wd.l) * s, size.coerceIn(5f, 72f), if (m.bold) 1 else 0, wordColor(px, w, h, wd, thr))
+            for ((k, wd) in m.seg.ws.withIndex()) {
+                // Due parole dell'OCR sono sempre staccate, anche quando i riquadri quasi si toccano ("of the")
+                val next = m.seg.ws.getOrNull(k + 1)
+                val ww = if (next != null && next.l > wd.l && next.text.firstOrNull()?.isLetterOrDigit() == true) min(wd.r - wd.l, max((wd.r - wd.l) * 0.6f, next.l - wd.l - size * 0.19f / s)) else wd.r - wd.l
+                glyphs += ExactLayout.Glyph(wd.text, wd.l * s, (mate?.base ?: m.base) * s, ww * s, size.coerceIn(5f, 72f), if (m.bold) 1 else 0, wordColor(px, w, h, wd, thr))
+            }
         }
 
         // Caselle: un ☐ per ogni quadratino stampato senza altro testo sopra
@@ -508,7 +563,7 @@ object ScanExact {
         }
         kept.forEach { r -> fills += pt(r) }
         tints(w, h, px).forEach { t -> fills += pt(t) }
-        return ExactLayout.build(ExactLayout.Page(pw, ph, fonts, glyphs, fills, emptyList(), pics)) { null }
+        return ExactLayout.build(ExactLayout.Page(pw, ph, fonts, glyphs, fills, emptyList(), pics, scan = true)) { null }
     }
 
     /** Gruppi di almeno 10 barre verticali vicine con la stessa altezza: codici a barre (riquadri in pixel). */

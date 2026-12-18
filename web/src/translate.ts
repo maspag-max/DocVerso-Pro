@@ -10,6 +10,7 @@
 import { BatchTranslator, TranslatorBacking } from '@mkljczk/bergamot-translator/translator.js';
 import { franc } from 'franc-min';
 import type { TranslateBatch } from './pdf/pdfToWord';
+import { fixedPhrase, polishItalian } from './phrases';
 import { GemmaMissing, gemmaSupports, gemmaTranslate, gpuName, isGpuError, loadGemma, resetGemma } from './gemma';
 import { allTerms, glossaryEnabled, inject, missingTerms, protect, restore, unquote } from './glossary';
 
@@ -247,13 +248,23 @@ export function makeTranslate(from: string, to: string, status: (m: string) => v
     try {
       // Testo dal riconoscimento (scansioni): parole corte attaccate alla seguente ("ofplants", "inthe")
       if (src === 'en') texts = texts.map(unglueEnglish);
-      return await Promise.all(texts.map(async text => {
-        const out = terms.length ? await withGlossary(text, true) : await one(text);
+      const toItalian = src === 'en' && to === 'it';
+      const plain = (text: string) => (terms.length ? withGlossary(text, true) : one(text));
+      // Formule fisse delle norme (Allegato, Tabella…, NOTA, Legenda): solo il resto passa dal traduttore
+      const fixes = texts.map(t => (toItalian ? fixedPhrase(t) : null));
+      // Per la stima del tempo contano solo le frasi che passano davvero dal modello
+      const slowTotal = fixes.filter(f => !f || f.core).length;
+      let slow = 0;
+      return await Promise.all(texts.map(async (text, k) => {
+        const fix = fixes[k];
+        let out = fix ? fix.before + (fix.core ? await plain(fix.core) : '') + fix.after : await plain(text);
+        if (toItalian) out = polishItalian(out);
         done++; progress?.(done, texts.length);
-        if (accurate) {
+        if (!fix || fix.core) slow++;
+        if (accurate && slow) {
           // Stima del tempo che manca (la traduzione accurata è lenta)
-          const per = (performance.now() - t0) / done;
-          const left = Math.round(per * (texts.length - done) / 60000);
+          const per = (performance.now() - t0) / slow;
+          const left = Math.round(per * (slowTotal - slow) / 60000);
           status(`Traduzione accurata ${languageName(src)} → ${languageName(to)}: ${done} di ${texts.length} paragrafi${done < texts.length ? ` (mancano circa ${left < 1 ? 'meno di un minuto' : left === 1 ? 'un minuto' : left + ' minuti'})` : ''}`);
         } else if (done === 1) status(`Traduzione ${languageName(src)} → ${languageName(to)}: ${texts.length} frasi…`);
         return out;

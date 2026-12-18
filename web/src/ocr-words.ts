@@ -11,9 +11,14 @@ interface TBlock { paragraphs: TPar[] }
 /** Lingue dell'OCR incluse nell'app (codice Tesseract per codice ISO). */
 export const OCR_LANGS: Record<string, string> = { it: 'ita', en: 'eng', fr: 'fra', de: 'deu', es: 'spa', pt: 'por' };
 
-/** Lingue da caricare: quella del documento se nota, sempre con italiano e inglese. */
+/**
+ * Lingue da caricare. Documento inglese: solo inglese (con l'italiano insieme "A1" diventa "Al", "S1" "51", e ci mette
+ * il doppio); altre lingue note: la loro più l'inglese; lingua da riconoscere: italiano e inglese.
+ */
 export function ocrLangs(docLang: string | undefined): string {
-  const set = new Set(['ita', 'eng']);
+  if (docLang === 'en') return 'eng';
+  if (docLang === 'it') return 'ita+eng';
+  const set = new Set(docLang && OCR_LANGS[docLang] ? ['eng'] : ['ita', 'eng']);
   const t = docLang ? OCR_LANGS[docLang] : undefined;
   if (t) set.add(t);
   return [...set].join('+');
@@ -37,7 +42,7 @@ export function wordsFrom(blocks: TBlock[] | null | undefined, minConfidence = 3
       if (NOISE.test(text) && (text.length > 1 ? w.confidence < 80 : !/^[-–—]$/.test(text) || w.confidence < 60)) continue;
       const cx = (w.bbox.x0 + w.bbox.x1) / 2;
       const base = bl && bl.x1 !== bl.x0 ? bl.y0 + (bl.y1 - bl.y0) * (cx - bl.x0) / (bl.x1 - bl.x0) : null;
-      out.push({ text, l: w.bbox.x0, t: w.bbox.y0, r: w.bbox.x1, b: w.bbox.y1, line, confidence: w.confidence, base: base !== null && base > w.bbox.y0 && base <= w.bbox.y1 + 2 ? base : null });
+      out.push({ text, l: w.bbox.x0, t: w.bbox.y0, r: w.bbox.x1, b: w.bbox.y1, line, confidence: w.confidence, base: base !== null && base > w.bbox.y0 + (w.bbox.y1 - w.bbox.y0) * 0.6 && base <= w.bbox.y1 + 2 ? base : null });
     }
   })));
   return out;
@@ -54,7 +59,7 @@ export const padWords = (ws: JsWord[], pad = 0.25): JsWord[] =>
  * Immagine per l'OCR: scala di grigi e linee lunghe (bordi di tabella, righe da compilare) tolte, perché
  * Tesseract le leggerebbe come lettere e sbaglierebbe le righe vicine. Restituisce una copia.
  */
-export function prepareForOcr(img: { data: Uint8ClampedArray; width: number; height: number }) {
+export function prepareForOcr(img: { data: Uint8ClampedArray; width: number; height: number }, block = false) {
   const { width: w, height: h, data } = img;
   const g = new Uint8ClampedArray(w * h);
   for (let i = 0; i < w * h; i++) g[i] = (data[i * 4] * 77 + data[i * 4 + 1] * 150 + data[i * 4 + 2] * 29) >> 8;
@@ -65,7 +70,8 @@ export function prepareForOcr(img: { data: Uint8ClampedArray; width: number; hei
   const thr = Math.min(paper - 60, 170);
   const dark = (i: number) => g[i] < thr;
   const erase = new Uint8Array(w * h);
-  const minH = Math.max(40, Math.round(w * 0.06)), minV = Math.max(30, Math.round(h * 0.025));
+  // Ritagli già puliti ([block]): niente da togliere, e le aste delle lettere ingrandite sembrerebbero linee
+  const minH = block ? Infinity : Math.max(40, Math.round(w * 0.06)), minV = block ? Infinity : Math.max(30, Math.round(h * 0.025));
   // Tratti orizzontali lunghi
   for (let y = 0; y < h; y++) {
     let x = 0;
@@ -102,8 +108,10 @@ export function prepareForOcr(img: { data: Uint8ClampedArray; width: number; hei
  */
 export async function recognizeWithRescue(
   width: number, height: number, pixels: Int32Array,
-  recognize: (zone: { left: number; top: number; width: number; height: number } | null) => Promise<TBlock[] | null | undefined>,
+  recognize: (zone: { left: number; top: number; width: number; height: number } | null) => Promise<TBlock[] | null | undefined>, block = false,
 ): Promise<JsWord[]> {
+  // Ritagli di scritte sicure: anche le letture incerte si restituiscono, decide chi le usa
+  if (block) return wordsFrom(await recognize({ left: 0, top: 0, width, height }), 12);
   const words = wordsFrom(await recognize(null));
   const zones = engine.missedTextZones(width, height, pixels, words as any);
   if ((globalThis as any).DOCVERSO_DEBUG) console.error('parole in alto:', words.filter(w => w.t < 240).map(w => `${w.text}@${Math.round(w.l)},${Math.round(w.t)}-${Math.round(w.r)},${Math.round(w.b)}`).join(' '));

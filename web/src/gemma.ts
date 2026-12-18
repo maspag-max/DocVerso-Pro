@@ -28,6 +28,24 @@ export async function webgpuAvailable(): Promise<boolean> {
   try { return !!(await (navigator as any).gpu?.requestAdapter()); } catch { return false; }
 }
 
+/**
+ * La traduzione accurata può partire? (scheda grafica e file del modello). Si controlla prima di leggere il
+ * documento: con una scansione lunga l'errore arriverebbe dopo mezz'ora di lavoro.
+ */
+export async function checkGemma(): Promise<void> {
+  if (!(await webgpuAvailable())) throw new GemmaMissing('La traduzione accurata richiede WebGPU: usa Chrome o Edge aggiornati. Su questo computer usa la traduzione veloce.');
+  // Il modello deve essere nella cartella del programma: scaricarlo dal browser (3 GB nella cache) è lento e
+  // si interrompe facilmente, quindi lo si scarica una volta con ScaricaModelloAccurato.bat
+  const local = new URL(import.meta.env.BASE_URL + LOCAL_DIR, location.href).href;
+  const has = (f: string) => fetch(local + GEMMA_ID + '/' + f, { method: 'HEAD' }).then(r => r.ok && !/text\/html/.test(r.headers.get('content-type') ?? ''), () => false); // solo l'intestazione, non i 2 GB
+  const files = ['config.json', 'tokenizer.json', 'tokenizer_config.json', 'onnx/model_q4.onnx', 'onnx/model_q4.onnx_data', 'onnx/model_q4.onnx_data_1'];
+  const missing = [];
+  for (const f of files) if (!(await has(f))) missing.push(f);
+  if (missing.length) throw new GemmaMissing(missing.length === files.length
+    ? 'Il modello della traduzione accurata non è nella cartella di DocVerso Pro. Chiudi DocVerso Pro, fai doppio clic su ScaricaModelloAccurato.bat (nella stessa cartella di DocVerso-Pro.bat), aspetta che finisca e riprova.'
+    : `Il modello della traduzione accurata è incompleto (mancano: ${missing.join(', ')}). Rilancia ScaricaModelloAccurato.bat nella cartella di DocVerso Pro: riprende da dove era arrivato.`);
+}
+
 let gen: Promise<TextGenerationPipeline> | null = null;
 /** Scheda grafica usata (per i messaggi d'errore). */
 export let gpuName = '';
@@ -45,7 +63,6 @@ export const isGpuError = (e: unknown) => /OrtRun|webgpu|GPUBuffer|BufferManager
 export function loadGemma(status: (m: string) => void): Promise<TextGenerationPipeline> {
   if (gen) return gen;
   gen = (async () => {
-    if (!(await webgpuAvailable())) throw new Error('La traduzione accurata richiede WebGPU: usa Chrome o Edge aggiornati. Su questo computer usa la traduzione veloce.');
     try {
       const ad: any = await (navigator as any).gpu.requestAdapter({ powerPreference: 'high-performance' });
       const i = ad?.info ?? {};
@@ -53,17 +70,7 @@ export function loadGemma(status: (m: string) => void): Promise<TextGenerationPi
       gpuName += ` (buffer max ${Math.round((ad?.limits?.maxBufferSize ?? 0) / 1048576)} MB)`;
     } catch { gpuName = 'scheda grafica'; }
     const { pipeline, env } = await import('@huggingface/transformers');
-    // Prima la copia nel pacchetto (funziona anche senza internet e dietro il proxy dell'ufficio)
-    const local = new URL(import.meta.env.BASE_URL + LOCAL_DIR, location.href).href;
-    // Il modello deve essere nella cartella del programma: scaricarlo dal browser (3 GB nella cache) è lento e
-    // si interrompe facilmente, quindi lo si scarica una volta con ScaricaModelloAccurato.bat
-    const has = (f: string) => fetch(local + GEMMA_ID + '/' + f, { method: 'HEAD' }).then(r => r.ok, () => false); // solo l'intestazione, non i 2 GB
-    const files = ['config.json', 'tokenizer.json', 'tokenizer_config.json', 'onnx/model_q4.onnx', 'onnx/model_q4.onnx_data', 'onnx/model_q4.onnx_data_1'];
-    const missing = [];
-    for (const f of files) if (!(await has(f))) missing.push(f);
-    if (missing.length) throw new GemmaMissing(missing.length === files.length
-      ? 'Il modello della traduzione accurata non è nella cartella di DocVerso Pro. Chiudi DocVerso Pro, fai doppio clic su ScaricaModelloAccurato.bat (nella stessa cartella di DocVerso-Pro.bat), aspetta che finisca e riprova.'
-      : `Il modello della traduzione accurata è incompleto (mancano: ${missing.join(', ')}). Rilancia ScaricaModelloAccurato.bat nella cartella di DocVerso Pro: riprende da dove era arrivato.`);
+    await checkGemma();
     const hasLocal = true;
     // Percorso relativo, non un indirizzo completo: con un indirizzo http Transformers.js (4.3) non controlla
     // i file locali del tokenizer e si ferma con "Cannot read properties of null (reading 'add_bos_token')"

@@ -5,6 +5,7 @@
 import { zipSync } from 'fflate';
 import * as engine from './engine/docverso-engine.mjs';
 import { fromK, toK } from './engine-types';
+import { OCR_WORKERS } from './ocr';
 import { openPdf, OPS } from './pdfjs';
 import { browserPlatform, rasterFromFile } from './platform';
 import { addScanPage, pdfToWord, translateBuilder, zipParts, type Ocr, type Progress, type TranslateBatch } from './pdf/pdfToWord';
@@ -29,7 +30,7 @@ const read = async (f: File) => new Uint8Array(await f.arrayBuffer());
 export async function pdfToDocx(file: File, opt: { ocr?: Ocr; translate?: TranslateBatch; suffix?: string; progress?: Progress }): Promise<OutFile> {
   const pdf = await openPdf(await read(file));
   try {
-    const bytes = await pdfToWord(pdf, { platform: browserPlatform, OPS, ocr: opt.ocr, translate: opt.translate, title: baseName(file.name), progress: opt.progress });
+    const bytes = await pdfToWord(pdf, { platform: browserPlatform, OPS, ocr: opt.ocr, ocrWorkers: OCR_WORKERS, translate: opt.translate, title: baseName(file.name), progress: opt.progress });
     return { name: `${baseName(file.name)}${opt.suffix ? ` (${opt.suffix})` : ''}.docx`, bytes, type: MIME.docx };
   } finally {
     await pdf.loadingTask.destroy();

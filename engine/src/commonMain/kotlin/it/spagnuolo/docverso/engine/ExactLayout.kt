@@ -38,7 +38,19 @@ object ExactLayout {
         /** Zone con disegni (curve, forme oblique): riprodotte come immagine ritagliata dalla pagina. */
         val art: List<Box>,
         val pics: List<Pic> = emptyList(),
+        /** Pagina misurata da un'immagine: posizioni e corpi oscillano un poco, si tollera di più. */
+        val scan: Boolean = false,
     )
+
+    private var scan = false
+    private var pageW = 0f
+    private var pageH = 0f
+    /** Righe a piè di pagina: in posizione fissa e scritte per prime, così restano sulla loro pagina qualunque cosa faccia il testo. */
+    private val feet = ArrayList<DocItem.Para>()
+    /** Parole composte che tengono il trattino anche quando la riga si spezza lì. */
+    val compound = Regex("(^|[^\\p{L}])(end|self|safety|non|robot|hand|pre|two|three|multi|high|low|well|load|quasi|one|real|long|short|off|on|re|co|anti|semi|electro|human|risk|work|cross|post|sub|so|up|out|in|by|ex|full|half|all|user|third|first|second|time|light|limited|reduced|monitored|single|double)-$", RegexOption.IGNORE_CASE)
+    /** Ciò che precede il testo di un elenco, di un titolo o di una nota. */
+    val marker = Regex("^([-–—•▪]|[a-z]\\)|\\d{1,2}\\)|\\d{1,2}|[A-Z]?\\d{0,2}(\\.\\d{1,2}){1,5}|(NOTE|NOTA|EXAMPLE|ESEMPIO)( \\d{1,2})?)$")
 
     private const val THIN = 2.5f
 
@@ -51,6 +63,7 @@ object ExactLayout {
      * serve per i disegni con testo sopra (loghi, intestazioni colorate), che vanno dietro al testo vero.
      */
     fun build(page: Page, cropErasing: ((Box, List<Box>) -> ByteArray?)? = null, crop: (Box) -> ByteArray?): DocItem.ExactPage {
+        scan = page.scan; pageW = page.w; pageH = page.h; feet.clear()
         val anchors = ArrayList<DocItem.Anchor>()
 
         // --- Linee e sfondi (gli sfondi delle celle diventano sfondi di cella, gli altri riquadri ancorati)
@@ -115,8 +128,10 @@ object ExactLayout {
         val lines = lines(free)
 
         // Margini: il testo deve stare dove sta nell'originale
-        val xs = lines.map { it.l } + grids.map { it.xs.first() }
-        val xr = lines.map { it.r } + grids.map { it.xs.last() }
+        // (le figure larghe, con il testo sopra e sotto, contano come il testo)
+        val wide = pictures.filter { a -> !a.behind && a.w > page.w * 0.5f && lines.any { it.bottom <= a.y + 2f } && lines.any { it.top >= a.y + a.h - 2f } }
+        val xs = lines.map { it.l } + grids.map { it.xs.first() } + wide.map { it.x }
+        val xr = lines.map { it.r } + grids.map { it.xs.last() } + wide.map { it.x + it.w }
         val ys = lines.map { it.top } + grids.map { it.ys.first() }
         val yb = lines.map { it.bottom } + grids.map { it.ys.last() }
         val mL = (xs.minOrNull() ?: 56f).coerceIn(0f, 56f).let { kotlin.math.floor(it) }
@@ -137,7 +152,8 @@ object ExactLayout {
         // Immagini affiancate o attaccate (figure fatte di più foto) restano ferme: insieme non si possono mettere nel testo
         fun near(a: DocItem.Anchor, b: DocItem.Anchor) = a.x < b.x + b.w + 8f && b.x < a.x + a.w + 8f && a.y < b.y + b.h + 8f && b.y < a.y + a.h + 8f
         val inline = pictures.filter { a ->
-            if (a.behind || a.w < 20f || a.h < 12f) return@filter false
+            val low = if (a.w > 120f) 7f else 12f // una formula su una riga è bassa e larga
+            if (a.behind || a.w < 20f || a.h < low) return@filter false
             // Fuori dai margini (fasce in cima o in fondo alla pagina, testate): ferme, nel testo finirebbero più giù
             if (a.y < mT - 1f || a.y + a.h > page.h - mB + 1f || a.x < mL - 6f || a.x + a.w > page.w - mR + 6f) return@filter false
             if (pictures.any { b -> b !== a && !b.behind && near(a, b) }) return@filter false
@@ -195,7 +211,7 @@ object ExactLayout {
                 }
             }
         }
-        return DocItem.ExactPage(page.w, page.h, mL, mT, mR, mB, blocks, anchors, rotated(page))
+        return DocItem.ExactPage(page.w, page.h, mL, mT, mR, mB, feet + blocks, anchors, rotated(page))
     }
 
     /**
@@ -318,6 +334,13 @@ object ExactLayout {
                 continue
             }
             val line = it.line!!
+            if (scan && line.top > pageH * 0.925f) {
+                val f = framed(line, fonts)
+                val middle = line.segs.size == 1 && abs((line.l + line.r) / 2f - pageW / 2f) < pageW * 0.03f
+                feet += if (middle) f.copy(align = DocItem.Align.CENTER, pieces = listOf(f.pieces[0].copy(x = 0f)), frame = f.frame!!.let { q -> floatArrayOf(40f, q[1], pageW - 80f, q[3]) }) else f
+                i++
+                continue
+            }
             // Riga accanto a qualcosa di già messo (sovrapposta): in posizione assoluta
             if (line.top < cursor - 1.5f) {
                 blocks += framed(line, fonts)
@@ -336,21 +359,21 @@ object ExactLayout {
                 val nx = items[i + group.size].line ?: break
                 val pv = group.last()
                 val step = nx.base - pv.base
-                val sameStep = group.size < 2 || abs(step - (group[1].base - group[0].base)) < 0.6f
+                val sameStep = group.size < 2 || abs(step - (group[1].base - group[0].base)) < (if (scan) 0.14f * pv.size else 0.6f)
                 val bodyL = if (group.size >= 2) group[1].l else nx.l
                 // Prima riga rientrata, sporgente (rientro negativo) o allineata; nell'elenco, allineata al testo
-                val aligned = abs(nx.l - bodyL) < 2f && (group.size >= 2 || abs(nx.l - firstBodyL) < 2f || abs(line.l - nx.l) in 2f..(6f * line.size))
+                val aligned = abs(nx.l - bodyL) < (if (scan) 3f else 2f) && (group.size >= 2 || abs(nx.l - firstBodyL) < (if (scan) 3f else 2f) || abs(line.l - nx.l) in 2f..(6f * line.size))
                 val pvOneSeg = pv.segs.size == 1 || (pv === line && bullet)
                 // Un titolo (grassetto/corsivo diverso dal testo che segue) non si fonde con il paragrafo
                 if (styleOf(pv, fonts) != styleOf(nx, fonts)) break
                 val ok = pvOneSeg && nx.segs.size == 1 && aligned &&
-                    abs(nx.size - pv.size) < max(0.6f, 0.075f * pv.size) && step > 0f && step < pv.size * 1.8f && sameStep && reach(pv)
+                    abs(nx.size - pv.size) < max(0.6f, (if (scan) 0.12f else 0.075f) * pv.size) && step > 0f && step < pv.size * 1.8f && sameStep && reach(pv)
                 if (!ok) break
                 group += nx
             }
             val size = group.maxOf { it.size }
             val nextBase = items.getOrNull(i + group.size)?.line?.base
-            val lineH = if (group.size > 1) group[1].base - group[0].base
+            val lineH = if (group.size > 1) (if (scan) (group.last().base - group[0].base) / (group.size - 1) else group[1].base - group[0].base)
             else (size * 1.15f).let { h -> if (nextBase != null && nextBase - line.base in size..h) nextBase - line.base else h }
             val before = (lineTop(line.base, size, lineH) - cursor).coerceAtLeast(0f)
             if (group.size > 1) {
@@ -361,14 +384,15 @@ object ExactLayout {
                         val last = runs.removeAt(runs.size - 1)
                         // A capo dopo un trattino: la parola si ricompone tenendo il trattino ("non-closed"); i documenti
                         // fatti con Word di solito non sillabano, quindi il trattino è quasi sempre una parola composta
-                        runs += if (last.text.endsWith("-") && last.text.length > 1 && !last.text.endsWith(" -")) last else last.copy(text = last.text + " ")
+                        val next = rs.firstOrNull()?.text?.firstOrNull()
+                        runs += if (last.text.endsWith("-") && last.text.length > 1 && !last.text.endsWith(" -")) (if (scan && next?.isLowerCase() == true && !compound.containsMatchIn(last.text)) last.copy(text = last.text.dropLast(1)) else last) else last.copy(text = last.text + " ")
                     }
                     runs += rs
                 }
                 val bodyL = group[1].l
                 val colRight = group.dropLast(1).maxOf { it.r }
                 // Tolleranza: LaTeX (microtype) sporge un poco a destra con trattini e punteggiatura
-                val tolJ = max(1.5f, 0.3f * size)
+                val tolJ = max(1.5f, (if (scan) 0.45f else 0.3f) * size)
                 // Due righe piene fino al bordo della colonna (paragrafo che continua nella colonna dopo): giustificato
                 val justify = (group.size > 2 && group.dropLast(1).all { abs(it.r - colRight) < tolJ }) ||
                     (group.size == 2 && group.all { abs(it.r - colR) < tolJ })
@@ -662,7 +686,9 @@ object ExactLayout {
             val segs = ArrayList<ArrayList<Word>>()
             for (w in row) {
                 val s = segs.lastOrNull()
-                if (s != null && w.l - s.last().r < max(max(1.2f * max(w.size, s.last().size), 6f), typical)) s += w else segs += arrayListOf(w)
+                // Scansioni: "a)", "—", "5.2", "NOTE 1" a inizio riga staccati dal testo sono l'inizio di un elenco o di un titolo
+                val lead = scan && s != null && segs.size == 1 && s.size <= 2 && w.l - s.last().r > 0.42f * w.size && marker.matches(s.joinToString(" ") { it.text })
+                if (s != null && !lead && w.l - s.last().r < max(max(1.2f * max(w.size, s.last().size), 6f), typical)) s += w else segs += arrayListOf(w)
             }
             val base = row.filter { w -> w.size >= row.maxOf { it.size } * 0.85f }.map { it.base }.sorted().let { it[it.size / 2] }
             TLine(segs.map { Seg(it).also { s -> s.base = base } })

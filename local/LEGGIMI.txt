@@ -9,14 +9,21 @@ Come si usa
 3. Lascia aperta la finestra nera mentre usi DocVerso Pro; chiudila quando hai finito.
 
 Cosa resta sul computer
-- I documenti non escono mai dal computer: lettura, conversione, riconoscimento del testo e
+- I documenti non escono dal computer: lettura, conversione, riconoscimento del testo e
   traduzione avvengono nel browser.
 - La traduzione inglese <-> italiano funziona senza internet: i modelli sono nella cartella
   app\modelli (Firefox Translations di Mozilla, verificati con le impronte ufficiali).
 - Per le altre lingue serve internet la prima volta (circa 35 MB per lingua); dopo il modello
   resta nella cache del browser. Alcune reti aziendali bloccano questo download.
 
-Traduzione veloce o accurata
+PDF scansionati (norme, manuali, vecchi documenti)
+- Filigrana, pagine girate, tabelle, figure e formule restano al loro posto; le scritte dentro le
+  figure sono tradotte. Ogni pagina originale diventa una pagina Word.
+- Se sai la lingua del documento sceglila nel campo "Da": la lettura è più precisa e più veloce.
+- Serve tempo: circa 5-10 secondi a pagina per la sola lettura (una norma di 250 pagine richiede
+  20-40 minuti con la traduzione veloce). Lascia aperta la scheda del browser.
+
+Traduzione veloce, accurata o con Claude
 - Veloce (Bergamot di Mozilla): pochi secondi per pagina, va bene su qualsiasi computer.
 - Accurata (TranslateGemma 4B di Google): italiano molto più naturale, ma lenta (su un PC
   d'ufficio anche 10-20 minuti per un articolo di 8 pagine). Serve Chrome o Edge aggiornati e una
@@ -26,24 +33,13 @@ Traduzione veloce o accurata
   ScaricaModelloAccurato.bat (a casa, se in ufficio il proxy blocca il download): lo mette nella
   cartella app\modelli e da allora funziona senza internet. Se il download si interrompe,
   rilancialo: riprende da dove era arrivato. Poi puoi copiare tutta la cartella sul PC dell'ufficio.
-- Senza lo script, la prima traduzione accurata scarica il modello da internet e lo tiene nella
-  cache del browser.
+- Con la traduzione accurata un documento lungo può richiedere molte ore: prova prima poche pagine.
+- Con Claude: la qualità migliore. DocVerso Pro ti dà un file di testo, lo alleghi in una chat di
+  Claude, scarichi il file tradotto e lo riporti in DocVerso Pro, che crea il Word. In questo caso il
+  testo del documento esce dal computer: controlla di poterlo fare per i documenti riservati o protetti.
 
 Glossario dei termini tecnici (inglese <-> italiano)
-- Nelle conversioni con traduzione c'è il riquadro "Traduzione veloce o accurata
-- Veloce (Bergamot di Mozilla): pochi secondi per pagina, va bene su qualsiasi computer.
-- Accurata (TranslateGemma 4B di Google): italiano molto più naturale, ma lenta (su un PC
-  d'ufficio anche 10-20 minuti per un articolo di 8 pagine). Serve Chrome o Edge aggiornati e una
-  scheda grafica (va bene anche quella integrata). Rileggi sempre il risultato: ogni tanto il
-  modello cambia il senso di una frase.
-- Il modello della traduzione accurata pesa circa 3 GB. Fai doppio clic su
-  ScaricaModelloAccurato.bat (a casa, se in ufficio il proxy blocca il download): lo mette nella
-  cartella app\modelli e da allora funziona senza internet. Se il download si interrompe,
-  rilancialo: riprende da dove era arrivato. Poi puoi copiare tutta la cartella sul PC dell'ufficio.
-- Senza lo script, la prima traduzione accurata scarica il modello da internet e lo tiene nella
-  cache del browser.
-
-Glossario dei termini tecnici": i termini
+- Nelle conversioni con traduzione c'è il riquadro "Glossario dei termini tecnici": i termini
   dell'elenco sono tradotti sempre allo stesso modo (es. confined space -> ambiente confinato,
   PPE -> DPI, risk assessment -> valutazione dei rischi), con articoli e concordanze corretti.
 - L'elenco si può modificare: una riga per termine, "inglese = italiano"; se il genere non è

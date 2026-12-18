@@ -171,4 +171,11 @@ dialog.pwd p { margin: 0 0 12px; color: var(--ink-soft); font-size: 14px; line-h
 dialog.pwd input { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); color: var(--ink); font: inherit; }
 dialog.pwd .row { display: flex; gap: 8px; margin-top: 14px; }
 dialog.pwd button.small { padding: 7px 14px; border-radius: 8px; border: 1px solid var(--stamp); background: var(--stamp); color: var(--stamp-ink); font: inherit; cursor: pointer; }
+dialog.assistant { max-width: min(560px, calc(100vw - 32px)); }
+dialog.assistant ol { margin: 0 0 12px; padding-left: 20px; display: grid; gap: 12px; font-size: 14px; line-height: 1.5; }
+dialog.assistant .pickbtn { display: inline-block; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--stamp); color: var(--stamp); cursor: pointer; }
+dialog.assistant code { background: var(--paper); padding: 2px 5px; border-radius: 5px; user-select: all; }
+dialog.assistant .state { color: var(--ink); font-weight: 600; min-height: 1.4em; }
+dialog.assistant button:disabled { opacity: .45; cursor: default; }
+.bynote { margin: 6px 0 0; font-size: 13.5px; line-height: 1.45; color: var(--ink-soft); }
 dialog.pwd button.ghost { background: transparent; color: var(--stamp); }

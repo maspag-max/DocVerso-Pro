@@ -60,6 +60,11 @@ export const browserPlatform: Platform = {
     ctx.putImageData(new ImageData(d, w, h), 0, 0);
     return rasterOf(c, ctx);
   },
+  pen(img) {
+    const c = fromRgba(img);
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    return { ctx, result: () => { const d = ctx.getImageData(0, 0, c.width, c.height); return { data: d.data, width: c.width, height: c.height }; } };
+  },
   async encodeImage(img) {
     const c = imageCanvas(img);
     if (!c) return null;
